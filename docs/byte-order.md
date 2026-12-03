@@ -1,113 +1,89 @@
 # Byte order
 
-**Read this before querying tables directly.** During development this caused a
-wrong conclusion about a finalizer, an unusable txid, and a join that silently
-matched zero rows. It is the single most likely source of a confidently wrong
-answer from this database.
+**Read this before querying tables directly.** Byte order has caused a wrong
+conclusion about a finalizer, an unusable txid, and joins that silently matched
+zero rows. It is the most likely source of a confidently wrong answer from this
+database.
 
 ## The rule
 
-**Every 32-byte value in this database is stored as RAW bytes.** The CLI
-displays whichever convention the node uses for that value, so CLI output can
-be pasted straight into an RPC call. If you query the tables yourself, you must
-convert.
+**Every 32-byte value in this database is stored as RAW bytes.** Joins between
+tables need no conversion. Conversion is only needed at the boundary with the
+node, and the node is not consistent about it.
 
-## Why it is confusing
+## What the node shows
 
-The node uses **three** different display conventions, and they do not agree
-even for the same logical thing:
+**v20 changed this.** From v20 every RPC, log line, the wallet and the GUI show
+keys and txids byte-reversed. Up to v19 the roster RPCs, `getbondinfo` and
+`getfinalizerrewardbalance` used raw order instead. Both forms are 64 hex
+characters, so a wrong guess fails silently: a v20 `getbondinfo` given a raw
+key answers `null`.
 
-| Type | Where it shows up | Node displays it |
-|---|---|---|
-| `PubKeyID` | certificate signatures, `get_tfl_recency_status`, `getbondinfo` bond keys | **reversed** |
-| `RosterMember.pub_key` | `get_tfl_roster_zats` / `get_tfl_roster_zec` | **forward** |
-| Zcash block hashes, txids | `getblock`, `getrawtransaction` | **reversed** |
-| `Blake3Hash` (BFT block hashes) | BFT internals | **forward** |
+| Value | RPCs and places | v20 | v19 and earlier |
+|---|---|---|---|
+| Finalizer key | `get_tfl_roster_zats`, `get_tfl_roster_with_addresses`, `get_tfl_roster_zec`, `getfinalizerrewardbalance` (argument) | **reversed** | raw |
+| Finalizer key | `get_tfl_recency_status`, `wallet_staking_positions`, node logs (`Pub{xxxx}`) | **reversed** | reversed |
+| Finalizer key | fat pointer bytes in PoW headers | raw | raw |
+| Bond key | `getbondinfo` (argument), `wallet_staking_positions`, `wallet_staking_action` | **reversed** | raw for `getbondinfo` |
+| Roster txid | `txids` in the roster RPCs | **reversed** | raw |
+| Block hash, txid | `getblock`, `getblockhash`, `getrawtransaction` | **reversed** | reversed |
+| BFT block hash | `cert.bft_hash` | raw; no RPC prints it | raw |
 
-The first two rows are the nasty one: the *same finalizer* appears under two
-different hex strings depending on which RPC you asked. A key from
-`get_tfl_recency_status` and a key from `get_tfl_roster_zats` that look
-completely unrelated can be the same participant.
+So on v20 the same finalizer appears as `433c5829…5c4409` in the roster, the
+recency RPC and the logs, and as `09445c8c…583c43` in this database and in the
+header bytes. On v19 the roster printed the raw form.
+
+The indexer works out which convention a node uses once per run
+(`Rpc::keys_reversed`): `get_tfl_recency_status` prints keys reversed on every
+release, so whichever orientation of the roster's keys it shares is the
+roster's. The roster's keys are put back in raw order before they are stored,
+and `getbondinfo` is called with keys in the node's order.
+
+One more trap: from PoW 36,308 to 59,200 some miners' builds wrote certificate
+signer keys **reversed inside the header bytes**. The indexer puts those back in
+raw roster order and marks them `cert_signer.reversed = 1`, so the table is
+consistent; a script reading headers itself has to do the same.
 
 ## Per-column reference
 
-| Column | Stored | To match RPC output |
+| Column | Stored | To match the node |
 |---|---|---|
-| `bft_signature.pub_key` | raw | **reverse** |
-| `roster_entry.pub_key` | raw | **reverse** for `PubKeyID`-style RPCs; forward matches `get_tfl_roster_*` |
-| `bft_block.cert_block_hash` | raw | forward — `Blake3Hash` displays forward |
-| `bft_block.candidate_hash` | raw | **reverse** (it is a Zcash block hash) |
+| `cert_signer.pub_key` | raw | **reverse** for any v20 RPC or log; as-is for a v19 roster RPC |
+| `roster_snapshot.pub_key` | raw | as `cert_signer` |
+| `staking_action.target_finalizer`, `from_finalizer`, `to_finalizer` | raw | as `cert_signer` |
+| `staking_action.bond_key`, `bond.bond_key` | raw | **reverse** for v20 `getbondinfo` and the wallet; as-is for v19 `getbondinfo` |
+| `staking_action.txid`, `bond.created_txid` | raw | **reverse** for `getrawtransaction` |
 | `pow_block.hash` | raw | **reverse** |
-| `staking_action.txid` | raw | **reverse** |
-| `staking_action.bond_key` | raw | **reverse** (`getbondinfo` takes the reversed form) |
-| `staking_action.target_finalizer` | raw | **reverse** |
-| `staking_action.challenge` | raw | opaque; no RPC displays it |
-
-Because everything is stored raw, **joins between tables always work directly**
-and need no conversion:
-
-```sql
--- correct as written
-FROM roster_entry r LEFT JOIN bft_signature s USING (bft_height, pub_key)
-FROM bft_block b JOIN pow_block p ON p.hash = b.candidate_hash
-```
-
-Conversion is only needed at the boundary with the node.
+| `cert.bft_hash` | raw | — |
 
 ## Converting
 
-The CLI does it for you:
+The CLI prints finalizer keys, bond keys and txids reversed, as a v20 node shows
+them, so its output pastes into v20 RPCs and matches the wallet, GUI and TUI.
+`crosslink-indexer finalizer` and `bonds --key` accept a key in either order.
+Only the database is raw.
 
-```sh
-crosslink-indexer finalizer <key-as-the-RPC-shows-it>   # default
-crosslink-indexer finalizer <raw-hex> --raw-order       # literal storage bytes
-```
-
-In SQLite there is no built-in byte-reverse, so reverse in your client:
+SQLite has no built-in byte reverse, so reverse in your client:
 
 ```python
 import sqlite3
 db = sqlite3.connect("crosslink.sqlite")
 
-rpc_key = "034ad1af698987ba532b7a9acbaecebae8af0d5057cccda0e48d2e0acd3487fe"
-raw = bytes.fromhex(rpc_key)[::-1]          # -> storage order
+from_logs = "433c5829...8c5c4409"            # recency RPC / logs form
+raw = bytes.fromhex(from_logs)[::-1]          # -> storage order
 
-rows = db.execute(
-    "SELECT COUNT(*) FROM bft_signature WHERE pub_key = ?", (raw,)
-).fetchone()
-
-# going the other way, for display:
-display = raw[::-1].hex()
+db.execute("SELECT COUNT(*) FROM cert_signer WHERE pub_key = ?", (raw,)).fetchone()
 ```
 
 ```sh
-# shell one-liner
 python3 -c "print(bytes.fromhex('<hex>')[::-1].hex())"
 ```
 
 ## Sanity checks
 
-Three cheap ways to catch a byte-order mistake before it becomes a conclusion:
-
-1. **`finalizer <key>` reporting "never appeared in any roster"** almost always
-   means the wrong order, not an unknown finalizer.
-2. **A PoW block hash should have leading zeros** in display order (that is what
-   the difficulty target requires). If your hex *ends* in zeros, it is reversed.
+1. **`finalizer <key>` reporting it never signed** usually means a key that is
+   not a finalizer at all, since the command tries both orders.
+2. **A PoW block hash should start with zeros** in display order. If your hex
+   ends in zeros, it is reversed.
 3. **A join returning exactly zero rows** is the classic signature. A genuine
-   mismatch usually returns *some* rows.
-
-## Worked example
-
-From a live node, `get_tfl_fat_pointer_to_bft_chain_tip` lists a signer as
-`fe8734cd0a2e8de4...`. That is `PubKeyID` display order, so the stored key is
-the reverse:
-
-```
-RPC display : fe8734cd0a2e8de4a0cdcc57500dafe8baceaecb9a7a2b53ba878969afd14a03
-raw storage : 034ad1af698987ba532b7a9acbaecebae8af0d5057cccda0e48d2e0acd3487fe
-```
-
-Both strings are valid 32-byte hex and both appear in node output, which is
-exactly why this is easy to get wrong: querying the display form as if it were
-raw returns a plausible-looking row for a *different* finalizer, rather than an
-error.
+   mismatch usually returns some rows.

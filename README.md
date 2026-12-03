@@ -1,71 +1,68 @@
 # crosslink-indexer
 
 Builds a queryable SQLite database of a Crosslink node's history, for analytics
-on **mining**, **staking actions**, and **finalizer behaviour**.
+on **mining**, **staking**, and **finalizer behaviour**, and renders a
+finalizer board from it.
 
 ## What it does
 
-A Crosslink node keeps those three domains in three different places, and only
-one of them is fully reachable over JSON-RPC. This tool reads all three and
-normalises them into one database you can query with plain SQL.
+Everything is read over the node's JSON-RPC, but two of the three domains are
+not exposed by any RPC in usable form:
 
-| Domain | Where the node keeps it | Reachable by RPC? |
+| Domain | Where the node keeps it | How this tool reads it |
 |---|---|---|
-| Finalizer behaviour | the `pos.chain` file on disk | tip only — no history |
-| Mining / PoW blocks | block store, via `getblock` | yes |
-| Staking actions | inside raw transaction bodies | **no — not exposed at all** |
+| Mining / PoW blocks | block store | `getblock` |
+| Finalizer behaviour | BFT chain inside zebra-state (no RPC for history) | the **fat pointer** at the end of every PoW header: the latest finalized BFT block and its certificate's signers |
+| Staking actions | inside raw transaction bodies | raw bytes deserialised with the node's own consensus code |
+| Bond values, roster, reward banks | node state | `getbondinfo`, `get_tfl_roster_*`, `getfinalizerrewardbalance` snapshots |
 
-The staking gap is the reason this exists as a Rust binary rather than a script.
 Staking actions live in the `VCrosslink` transaction variant (tx version 7,
 version group `0xFFFFFFFE`), serialised after the Orchard bundle. No RPC decodes
-them, so the only way to see one is to pull each transaction's raw bytes and
-deserialise them with the node's own consensus code — which is what this does.
+them, so this is a Rust binary linked against the monolith's own
+`zcash_primitives`.
 
-Likewise the BFT chain: `get_tfl_fat_pointer_to_bft_chain_tip` gives you the
-current tip and nothing behind it, while `pos.chain` holds every decided block,
-every certificate signature, and the full roster with voting power at every
-height.
+Until v16 the node wrote its BFT chain to a `pos.chain` file, which earlier
+versions of this tool read. That file no longer exists; the fat pointers are
+the replacement. They miss only BFT blocks decided between two PoW blocks
+(where the next header points past them) and carry no per-height roster, so
+eligibility is inferred from each finalizer's own signing span.
 
 ## What you get
 
-Roughly, on a node at PoW height ~515k / BFT height ~99k:
+On the featurenet at PoW ~219k / BFT ~158k (v20):
 
 ```
-bft_block        99,397 rows    one per decided BFT block
-bft_signature     1.36M rows    who signed each certificate
-roster_entry      3.89M rows    who was eligible, and with how much power
-pow_block          515k rows    blocks, miners, subsidies, difficulty
-staking_action     8,649 rows   decoded bonds, unbondings, withdrawals, retargets
-                    ~614 MB
+pow_block        219,012 rows   blocks, miners, subsidies, difficulty, fat pointer
+cert             129,387 rows   one per finalized BFT block a header points at
+cert_signer    1,378,599 rows   who signed each certificate
+staking_action    15,252 rows   bonds, conversions, retargets, unbondings, withdrawals
+bond              14,724 rows   lifecycle per bond, plus its value from the node
+roster_snapshot       55 rows   per snapshot: stake, seat, address, reward bank
 ```
 
-Indexing the full `pos.chain` (1.4 GB) takes about **10 seconds**. A full
-515k-block RPC backfill takes about **6 minutes** at ~1,500 blocks/sec. Both
-commands are incremental, so keeping it current costs milliseconds.
+A full backfill takes under a minute (~3,400 blocks/s with 8 fetch threads).
+Every command is incremental.
 
 ## Quickstart
 
-Requires a sibling checkout of the monolith (see
-[docs/installation.md](docs/installation.md) — this is not optional, and the
-committed `Cargo.lock` is load-bearing).
+Requires a sibling worktree of the monolith at the `v20` tag (see
+[docs/installation.md](docs/installation.md)).
 
 ```sh
 cargo build --release
-
-# optional, but assumed by every example below: put it on your PATH
 ln -s "$PWD/target/release/crosslink-indexer" ~/.local/bin/crosslink-indexer
 
-POS=~/.cache/zebra/<your-cache-dir>/pos.chain
-crosslink-indexer bft --pos-chain "$POS"   # ~10s
-crosslink-indexer pow                      # ~6 min first run
-
-crosslink-indexer stats
-crosslink-indexer participation --from 95000
+crosslink-indexer pow          # blocks, staking actions, certificates (to the finalized height)
+crosslink-indexer roster       # stake, seats, addresses, reward banks
+crosslink-indexer bonds        # bond lifecycle + live values; per-finalizer APR and funders
+crosslink-indexer finalizers   # 7-day reliability board
+crosslink-indexer calendar     # staking window, upgrades, end of support, slashforks
+crosslink-indexer slash        # bonds a scheduled slashfork would burn
+crosslink-indexer dashboard --out board.html
 ```
 
-Run these **from the repo directory**, or pass `--db <absolute path>`. `--db`
-is a relative path by default, so the working directory decides which database
-you get — see [below](#three-things-to-know-up-front).
+For monitoring, run `pow` and then `finalizers --alert-minutes 30` from cron:
+it exits 2 and names any seated finalizer that has not signed in 30 minutes.
 
 ## Documentation
 
@@ -74,51 +71,30 @@ you get — see [below](#three-things-to-know-up-front).
 | [docs/installation.md](docs/installation.md) | Build requirements, the path dependency, why `Cargo.lock` is committed |
 | [docs/concepts.md](docs/concepts.md) | The Crosslink data model — BFT vs PoW, certificates, rosters, staking periods, bond lifecycle |
 | [docs/cli.md](docs/cli.md) | Every command and flag, with examples and resume semantics |
-| [docs/schema.md](docs/schema.md) | Every table and column, indexes, and how the tables join |
-| [docs/queries.md](docs/queries.md) | A cookbook of analytics queries for all three domains |
-| [docs/byte-order.md](docs/byte-order.md) | **Read before writing queries.** Three different hex conventions are in play |
-| [docs/operations.md](docs/operations.md) | Keeping it current, performance, sizing, safe rebuilds |
+| [docs/schema.md](docs/schema.md) | Every table and column, and how the tables join |
+| [docs/queries.md](docs/queries.md) | A cookbook of analytics queries |
+| [docs/byte-order.md](docs/byte-order.md) | **Read before writing queries.** Several hex conventions are in play |
+| [docs/operations.md](docs/operations.md) | Keeping it current, upgrades, performance |
 | [docs/findings.md](docs/findings.md) | Notable things the index has surfaced so far |
 
-## Three things to know up front
+## Things to know up front
 
-**Byte order will bite you.** The node uses three different hex display
-conventions for 32-byte values, and the same finalizer can appear under two
-different hex strings depending on which RPC you asked. This tool stores raw
-bytes everywhere and displays the node's convention. Read
-[docs/byte-order.md](docs/byte-order.md) before querying tables directly.
+**Byte order will bite you.** Keys and txids are stored raw. From v20 every
+RPC, log and the wallet shows them byte-reversed; up to v19 the roster RPCs,
+`getbondinfo` and `getfinalizerrewardbalance` used raw order. The indexer
+detects which a node uses, and prints keys reversed as v20 does. See
+[docs/byte-order.md](docs/byte-order.md).
 
-**`pos.chain` is a live file.** The running node holds it open in append mode
-and `unwrap()`s on write failure, so damaging it takes the node down. This tool
-opens it strictly read-only and never writes to it. See
-[docs/operations.md](docs/operations.md#poschain-safety).
+**Network upgrades change the parser.** Each featurenet upgrade gives staking
+transactions a new consensus branch id, and a parser that does not know it
+rejects every one of them silently (this is how the v14 build missed every
+staking action after PoW 55,296). Build against a monolith that knows every
+upgrade scheduled on the network; `calendar` lists them. It builds against the
+v20 tag, which knows FeaturenetUpgrade4 (PoW 213,000).
 
 **The working directory picks your database.** `--db` defaults to the relative
-path `crosslink.sqlite`, and the file is created on first use. Run the tool from
-somewhere else and it will not complain — it quietly creates a second, empty
-database and reports zeros:
-
-```
-$ cd /tmp && crosslink-indexer stats
-== BFT / finalizer ==
-  bft blocks       : 0
-```
-
-So if `stats` shows zeros on an index you know is populated, check where you are
-before re-indexing anything. Pass `--db ~/crosslink-indexer/crosslink.sqlite` to
-work from anywhere. See
-[docs/installation.md](docs/installation.md#where-you-run-it-from-matters).
-
-## Status
-
-Working and in use, but young. The formats it parses are still under
-development in the monolith — `BftBlock` is at version 2 and its own source
-warns against changing the layout without bumping the version. When the node's
-formats move, rebuild against the updated monolith and re-index. The indexer
-records format versions, so a change surfaces as data rather than silent
-mis-parsing.
-
-Known limits are listed in [docs/schema.md](docs/schema.md#limits).
+path `crosslink.sqlite` and is created on first use. Pass an absolute path to
+work from anywhere.
 
 ## License
 

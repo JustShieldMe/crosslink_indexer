@@ -1,6 +1,6 @@
 # Query cookbook
 
-Analytics queries for the three domains. All run against `crosslink.sqlite`:
+Analytics queries for finalizers, mining and staking. All run against `crosslink.sqlite`:
 
 ```sh
 sqlite3 crosslink.sqlite
@@ -15,155 +15,125 @@ sqlite3 crosslink.sqlite
 
 ## Finalizer behaviour
 
+Certificates come from the fat pointers in PoW headers: `cert` has one row per
+finalized BFT block some header points at, `cert_signer` who signed it. There is
+no per-height roster, so "eligible" is taken as every certificate inside a
+finalizer's own signing span. `crosslink-indexer finalizers` does the same with
+a cut-off for finalizers that recently went quiet.
+
 ### Participation leaderboard
 
 ```sql
-SELECT hex(r.pub_key)                              AS pub_key_raw,
-       COUNT(*)                                    AS eligible,
-       SUM(s.pub_key IS NOT NULL)                  AS signed,
-       ROUND(100.0 * SUM(s.pub_key IS NOT NULL) / COUNT(*), 1) AS pct,
-       ROUND(AVG(r.voting_power) / 1e8, 2)         AS mean_ctaz
-FROM roster_entry r
-LEFT JOIN bft_signature s USING (bft_height, pub_key)
-GROUP BY r.pub_key
-ORDER BY mean_ctaz DESC;
+WITH span AS (
+  SELECT pub_key, MIN(bft_height) AS first, MAX(bft_height) AS last, COUNT(*) AS signed
+  FROM cert_signer GROUP BY pub_key
+)
+SELECT hex(s.pub_key) AS pub_key_raw, s.signed,
+       (SELECT COUNT(*) FROM cert c WHERE c.bft_height BETWEEN s.first AND s.last) AS seen,
+       ROUND(100.0 * s.signed /
+             (SELECT COUNT(*) FROM cert c WHERE c.bft_height BETWEEN s.first AND s.last), 1) AS pct
+FROM span s ORDER BY pct;
 ```
 
 ### Finalizers that have gone quiet
 
-Still in the roster, no longer signing — the highest-value alert in the dataset.
+Seated finalizers ranked by how long ago they last signed.
 
 ```sql
 SELECT hex(r.pub_key) AS pub_key_raw,
-       COUNT(*) AS eligible,
-       SUM(s.pub_key IS NOT NULL) AS signed,
-       ROUND(AVG(r.voting_power) / 1e8, 2) AS mean_ctaz
-FROM roster_entry r
-LEFT JOIN bft_signature s USING (bft_height, pub_key)
-WHERE r.bft_height > (SELECT MAX(bft_height) - 1000 FROM bft_block)
-GROUP BY r.pub_key
-HAVING signed * 1.0 / eligible < 0.5
-ORDER BY mean_ctaz DESC;
+       ROUND(r.voting_power / 1e8) AS ctaz,
+       (SELECT MAX(first_time) FROM cert) -
+         (SELECT MAX(c.first_time) FROM cert c JOIN cert_signer s USING (bft_height)
+          WHERE s.pub_key = r.pub_key) AS seconds_silent
+FROM roster_snapshot r
+WHERE r.pow_height = (SELECT MAX(pow_height) FROM roster_snapshot)
+ORDER BY r.voting_power DESC LIMIT 12;
 ```
 
 ### Participation trend for one finalizer
 
-Buckets of 1,000 heights, to see when behaviour changed.
+Daily buckets, to see when behaviour changed.
 
 ```sql
-SELECT (r.bft_height / 1000) * 1000 AS bucket,
-       COUNT(*) AS eligible,
+SELECT date(c.first_time, 'unixepoch') AS day,
+       COUNT(*) AS seen,
        SUM(s.pub_key IS NOT NULL) AS signed,
        ROUND(100.0 * SUM(s.pub_key IS NOT NULL) / COUNT(*), 1) AS pct
-FROM roster_entry r
-LEFT JOIN bft_signature s USING (bft_height, pub_key)
-WHERE r.pub_key = :raw_key
-GROUP BY bucket ORDER BY bucket;
+FROM cert c
+LEFT JOIN cert_signer s ON s.bft_height = c.bft_height AND s.pub_key = :raw_key
+GROUP BY day ORDER BY day;
 ```
 
-### How close finality runs to the two-thirds threshold
+### Late signers: inclusion by certificate size
+
+A certificate closes once more than 2/3 of power has signed. A finalizer that is
+in every 12-signer certificate but few 10- or 11-signer ones is online but late.
 
 ```sql
-SELECT bft_height,
-       signer_count, roster_size,
-       ROUND(100.0 * signer_power / roster_power, 2) AS power_pct
-FROM bft_block
-WHERE roster_power > 0
-ORDER BY 1.0 * signer_power / roster_power
-LIMIT 50;
+WITH size AS (SELECT bft_height, COUNT(*) AS n FROM cert_signer GROUP BY bft_height)
+SELECT z.n AS cert_size, COUNT(*) AS certs,
+       SUM(EXISTS (SELECT 1 FROM cert_signer s WHERE s.bft_height = z.bft_height AND s.pub_key = :raw_key)) AS included
+FROM size z
+WHERE z.bft_height >= (SELECT MIN(bft_height) FROM cert_signer WHERE pub_key = :raw_key)
+GROUP BY z.n ORDER BY z.n DESC;
 ```
 
-Margin over time, to spot drift toward the line:
+### Certificate size over time
 
 ```sql
-SELECT (bft_height / 5000) * 5000 AS bucket,
-       ROUND(AVG(100.0 * signer_power / roster_power), 2) AS mean_power_pct,
-       ROUND(MIN(100.0 * signer_power / roster_power), 2) AS worst_pct
-FROM bft_block WHERE roster_power > 0
-GROUP BY bucket ORDER BY bucket;
+WITH size AS (SELECT bft_height, COUNT(*) AS n FROM cert_signer GROUP BY bft_height)
+SELECT date(c.first_time, 'unixepoch') AS day,
+       ROUND(AVG(z.n), 2) AS mean_signers,
+       ROUND(100.0 * SUM(z.n >= 12) / COUNT(*), 1) AS pct_full
+FROM cert c JOIN size z USING (bft_height)
+GROUP BY day ORDER BY day;
 ```
 
 ### Consensus rounds
 
-Round 0 means decided first try. A rising distribution means consensus is
-working harder.
+Round 0 means decided first try. On this featurenet most heights decide in
+round 3 or later.
 
 ```sql
-SELECT cert_round, COUNT(*) AS blocks
-FROM bft_block GROUP BY cert_round ORDER BY cert_round;
-
-SELECT (bft_height / 5000) * 5000 AS bucket,
-       ROUND(AVG(cert_round), 2) AS mean_round,
-       MAX(cert_round) AS worst
-FROM bft_block GROUP BY bucket ORDER BY bucket;
+SELECT round, COUNT(*) AS certs FROM cert GROUP BY round ORDER BY round;
 ```
 
 ### Finality stalls
 
-Heights that needed an unusual number of rounds, joined to the PoW block they
-finalized for a calendar date. `cert_round >= 10` is a deliberate cutoff, not a
-round number: 99.91% of this chain's history decides in under 10 rounds, so
-crossing it is already rare (86 heights out of 99,467 at last count).
+Gaps between consecutive certificates, by the time of the first header that
+carried each.
 
 ```sql
-SELECT b.bft_height, b.cert_round, b.roster_size,
-       ROUND(b.roster_power/1e8,2) AS roster_ctaz, b.signer_count,
-       ROUND(100.0*b.signer_power/b.roster_power,2) AS pct,
-       datetime(p.time,'unixepoch') AS approx_time
-FROM bft_block b
-LEFT JOIN pow_block p ON p.hash = b.candidate_hash
-WHERE b.cert_round >= 10
-ORDER BY b.bft_height DESC;
+WITH g AS (
+  SELECT bft_height, first_pow_height, first_time,
+         first_time - LAG(first_time) OVER (ORDER BY bft_height) AS gap
+  FROM cert
+)
+SELECT bft_height, first_pow_height, datetime(first_time, 'unixepoch') AS resumed, gap / 60 AS minutes
+FROM g WHERE gap > 600 ORDER BY gap DESC;
 ```
 
-Whether the roster itself moved right around a flagged height — a real
-membership change would explain a struggle to re-establish quorum; an
-unchanged roster points elsewhere:
+### Byte-reversed signer entries
+
+Some miners' builds wrote every signer key reversed (PoW 36,308-59,200). Those
+entries are stored in roster order with `reversed = 1`:
 
 ```sql
-SELECT 'joined' AS chg, hex(pub_key) FROM roster_entry
-WHERE bft_height = :h
-  AND pub_key NOT IN (SELECT pub_key FROM roster_entry WHERE bft_height = :h - 1)
-UNION ALL
-SELECT 'left', hex(pub_key) FROM roster_entry
-WHERE bft_height = :h - 1
-  AND pub_key NOT IN (SELECT pub_key FROM roster_entry WHERE bft_height = :h);
-```
-
-> `bft_block` carries no timestamp of its own — only `cert_height`/`cert_round`
-> and the roster/signer tallies. The `approx_time` above is the *finalized PoW
-> block's* time, which is a fine proxy but not the moment the BFT decision
-> itself landed. See [findings.md](findings.md#finality-stalls-are-rare-isolated-and-correlate-with-small-quorums).
-
-### Roster churn
-
-```sql
-SELECT bft_height, roster_size, ROUND(roster_power / 1e8, 2) AS total_ctaz
-FROM bft_block
-WHERE bft_height % 1000 = 0
-ORDER BY bft_height;
-```
-
-Joiners and leavers:
-
-```sql
-SELECT hex(pub_key) AS pub_key_raw,
-       MIN(bft_height) AS joined, MAX(bft_height) AS last_seen
-FROM roster_entry GROUP BY pub_key ORDER BY joined;
+SELECT MIN(c.first_pow_height), MAX(c.first_pow_height), COUNT(*)
+FROM cert_signer s JOIN cert c USING (bft_height) WHERE s.reversed = 1;
 ```
 
 ### Stake concentration
 
-How much power the top finalizer holds at a height — a centralisation measure.
-
 ```sql
-SELECT bft_height,
-       ROUND(100.0 * MAX(voting_power) /
-             (SELECT roster_power FROM bft_block b
-              WHERE b.bft_height = r.bft_height), 2) AS top_holder_pct
-FROM roster_entry r
-WHERE bft_height % 5000 = 0
-GROUP BY bft_height ORDER BY bft_height;
+WITH r AS (
+  SELECT voting_power, ROW_NUMBER() OVER (ORDER BY voting_power DESC) AS seat
+  FROM roster_snapshot WHERE pow_height = (SELECT MAX(pow_height) FROM roster_snapshot)
+)
+SELECT seat, ROUND(voting_power / 1e8) AS ctaz,
+       ROUND(100.0 * SUM(voting_power) OVER (ORDER BY seat) /
+             (SELECT SUM(voting_power) FROM r WHERE seat <= 12), 1) AS cumulative_pct
+FROM r WHERE seat <= 12;
 ```
 
 ---
@@ -342,63 +312,80 @@ GROUP BY target_finalizer ORDER BY retargets DESC;
 
 ### Staking window usage
 
-Where in the 150-block period actions actually land.
+Where in the 10,368-block staking period actions land (the window is the first
+3,456 blocks).
 
 ```sql
-SELECT period_offset, COUNT(*) AS n
-FROM staking_action GROUP BY period_offset ORDER BY period_offset;
+SELECT period_offset / 288 * 288 AS offset_bucket, COUNT(*) AS n
+FROM staking_action GROUP BY offset_bucket ORDER BY offset_bucket;
 ```
 
-Actions consensus would reject (mirrors `check_staking_day_window` exactly):
+Actions consensus would reject (mirrors `check_staking_day_window`: Retarget
+and Convert are exempt). There should be none.
 
 ```sql
 SELECT height, period_offset, kind_name, ROUND(amount_zats / 1e8, 4) AS ctaz
 FROM staking_action
-WHERE period_offset >= 70
-  AND kind_name != 'RetargetDelegationBond'
+WHERE period_offset >= 3456
+  AND kind_name NOT IN ('RetargetDelegationBond', 'ConvertFinalizerRewardToDelegationBond')
   AND height NOT IN (1120, 2320, 2620, 2621, 3224)
 ORDER BY height;
+```
+
+### Bond values and yield
+
+Run `crosslink-indexer bonds` first; it fills `bond` and asks the node for each
+bond's value.
+
+```sql
+SELECT hex(target_finalizer) AS finalizer_raw,
+       COUNT(*) AS live_bonds,
+       ROUND(SUM(principal_zats) / 1e8) AS principal,
+       ROUND(SUM(rpc_amount_zats) / 1e8) AS value_now,
+       ROUND(100.0 * (SUM(rpc_amount_zats) - SUM(principal_zats)) / SUM(principal_zats), 1) AS growth_pct
+FROM bond WHERE rpc_status IN (0, 1)
+GROUP BY target_finalizer ORDER BY value_now DESC;
+```
+
+### Who funds each finalizer
+
+```sql
+SELECT hex(target_finalizer) AS finalizer_raw, funder_address,
+       COUNT(*) AS bonds, ROUND(SUM(principal_zats) / 1e8) AS principal
+FROM bond WHERE rpc_status IN (0, 1) AND funder_address IS NOT NULL
+GROUP BY target_finalizer, funder_address
+ORDER BY finalizer_raw, principal DESC;
 ```
 
 ---
 
 ## Cross-chain
 
-### BFT finalization against the PoW block it finalized
+### Which BFT block each PoW header points at
 
 ```sql
-SELECT b.bft_height, p.height AS pow_height, p.time
-FROM bft_block b JOIN pow_block p ON p.hash = b.candidate_hash
-ORDER BY b.bft_height DESC LIMIT 20;
+SELECT height, datetime(time, 'unixepoch') AS time, fp_bft_height, fp_round, fp_signers
+FROM pow_block ORDER BY height DESC LIMIT 20;
 ```
 
-### Finalization lag
-
-How far behind the PoW tip finality runs, in blocks.
+### BFT blocks finalized per day
 
 ```sql
-WITH j AS (
-  SELECT b.bft_height, p.height AS pow_height
-  FROM bft_block b JOIN pow_block p ON p.hash = b.candidate_hash
-)
-SELECT bft_height, pow_height,
-       (SELECT MAX(height) FROM pow_block) - pow_height AS blocks_behind_tip
-FROM j ORDER BY bft_height DESC LIMIT 20;
+SELECT date(first_time, 'unixepoch') AS day, COUNT(*) AS certs, ROUND(AVG(round), 2) AS mean_round
+FROM cert GROUP BY day ORDER BY day;
 ```
 
 ### Time from stake to voting power
 
-Correlate a bond's creation height with when its target finalizer's power rose.
+When a newly funded finalizer first signed, against its first bond.
 
 ```sql
-SELECT s.height AS staked_at_pow_height,
-       ROUND(s.amount_zats / 1e8, 2) AS ctaz,
-       hex(s.target_finalizer) AS finalizer_raw,
-       MIN(r.bft_height) AS first_bft_height_seen
-FROM staking_action s
-JOIN roster_entry r ON r.pub_key = s.target_finalizer
-WHERE s.kind_name = 'CreateNewDelegationBond'
-GROUP BY s.txid ORDER BY s.height DESC LIMIT 20;
+SELECT hex(b.target_finalizer) AS finalizer_raw,
+       MIN(b.created_height) AS first_bond_pow_height,
+       (SELECT MIN(c.first_pow_height) FROM cert c JOIN cert_signer s USING (bft_height)
+        WHERE s.pub_key = b.target_finalizer) AS first_signed_pow_height
+FROM bond b GROUP BY b.target_finalizer
+HAVING first_signed_pow_height IS NOT NULL ORDER BY first_bond_pow_height;
 ```
 
 ---
@@ -414,5 +401,5 @@ same file:
 
 ```sql
 INSTALL sqlite; LOAD sqlite;
-SELECT * FROM sqlite_scan('crosslink.sqlite', 'roster_entry') LIMIT 10;
+SELECT * FROM sqlite_scan('crosslink.sqlite', 'cert_signer') LIMIT 10;
 ```

@@ -1,5 +1,113 @@
 # Findings
 
+The first section is from the **current featurenet** (v20, PoW ~219k / BFT
+~158k, indexed 2026-12-02). Everything after it is from the previous devnet;
+see the note there.
+
+---
+
+## Latest finality stall: BFT 158,074, caused by a 17-minute PoW pause
+
+**What happened.** On 2026-12-02 BFT height 158,073 was decided at 19:58:40
+UTC, and 158,074 was not decided until 20:16:57. That is 18 minutes and 44
+failed rounds, the longest stall since the network moved to v20. Rounds 0–43
+had **no proposal at all**: every finalizer prevoted and precommitted nil, and
+the round timeout grew from about 3 s to about 45 s.
+
+**Cause: no PoW block to propose on.** PoW block 218,888 was mined at
+19:58:34; 218,889 not until 20:15:16 (a 1,002 s gap, when the 20 blocks before
+it averaged 7.5 s). A BFT block finalizes a PoW snapshot and must carry the σ = 4
+PoW headers above it (`bc_confirmation_depth_sigma`). 158,073 had used
+everything up to 218,888, so 158,074 needed PoW 218,889 before any finalizer
+could propose. When 218,889 arrived, 158,074 was decided within 1.7 minutes, in
+round 44. Most of that wait was the round timeout, which had grown by then.
+
+| Time (UTC) | PoW tip | BFT |
+|---|---|---|
+| 19:58:34 | 218,888 mined | |
+| 19:58:40 | | 158,073 decided |
+| 19:58:40 – 20:16:57 | no block | 158,074: rounds 0–43, no proposal, all nil |
+| 20:15:16 | 218,889 mined, by a small miner | |
+| 20:16:57 | | 158,074 decided, round 44 |
+| 20:18:46 | 218,894 | 158,075 decided after 12 rounds, then normal |
+
+**Why PoW paused.** Over the last 500 blocks two miners, `tmHU16wu…` (52%) and
+`tmEnjkwb…` (32%), produced 84% of blocks. Both stopped producing at 218,888
+together, and both were back within one or two blocks once a small miner
+extended the chain. That pattern repeats at every pause today:
+
+* **Not difficulty.** Difficulty before the pause was 29,668, and the blocks just
+  before were coming every few seconds at that level. After the pause the big
+  miners resumed at the same or a higher difficulty. A miner leaving because
+  difficulty rose would not return at a higher one.
+* **Not a consensus cap.** The tip was 5 blocks above the finalized height.
+  v20 has no rule that refuses a PoW block at that gap: the σ rule only sets a
+  minimum depth for a carried certificate, and `FINALITY_LIVENESS_ALLOWANCE`
+  only gates the PoS payout, which is disabled.
+* **Not a fork or rejection.** The node logged no rejected blocks, no reorgs
+  and no competing tips during the pause. Its own templates for 218,889
+  refreshed normally and picked up 158,073.
+* **It began when the second big miner arrived.** `tmEnjkwb…` first mined on
+  2026-11-28 and there were no pauses over 5 minutes on 11-28 or 11-29.
+  `tmHU16wu…` first mined at 06:37 UTC on 2026-11-30 (PoW 210,561); the first
+  pause came at 07:00 that day.
+
+So the two dominant miners stall on the same height at the same time, and only
+a new tip from someone else gets them going again. What makes them stop is
+inside their mining setups and can't be seen from chain data or from one
+node's log. One likely explanation is a template or work-distribution path that
+does not move on until the tip changes.
+
+**How often.** PoW gaps over 5 minutes, by UTC day:
+
+| Day | Blocks | Mean spacing | Gaps > 5 min | Gaps > 10 min | Longest |
+|---|---|---|---|---|---|
+| 11-28 | 3,418 | 25.3 s | 0 | 0 | 4 min |
+| 11-29 | 3,439 | 25.1 s | 0 | 0 | 4 min |
+| 11-30 | 3,304 | 26.1 s | 19 | 2 | 14 min |
+| 12-01 | 3,301 | 26.1 s | 30 | 3 | 14 min |
+| 12-02 (to 21:17) | 2,784 | 27.0 s | 46 | 10 | 16 min |
+
+Mean spacing still holds near the 25 s target, because the difficulty
+adjustment averages the bursts and the pauses together. That hides the problem
+from a blocks-per-day chart. On 12-02 BFT needed 30 or more rounds at 20
+heights. Every one of them waited on a PoW gap of 4.9 to 16.7 minutes, measured
+between the PoW blocks that carried it and the previous certificate. The earlier stall
+observed live at BFT 156,616 (about 04:30 UTC) had the same shape: PoW paused
+at 216,876 and again at 216,877 (5 and 8 minutes), and a small miner broke
+both.
+
+**What would help.**
+* Operators of the two large miners: check what your miner does between a
+  BFT decision and the next tip.
+* Protocol: BFT liveness depends on PoW liveness here. While PoW pauses, BFT
+  cannot even propose, and the round timeout keeps growing, so the stall
+  outlasts the pause.
+
+**Verification.** Rounds and timings are from this node's BFT log
+(`8:158074.<round>` lines: no `PROPOSAL_CHUNK` until round 44). PoW times,
+miners and difficulty are from `pow_block`. The σ and allowance rules are read
+from v20's `zebra-state/src/new_network/bft.rs` and `zcash_primitives` `bft.rs`.
+Reproduce the gap list with:
+
+```sql
+WITH p AS (SELECT height, time, miner_address m,
+                  time - LAG(time) OVER (ORDER BY height) dt,
+                  LAG(miner_address) OVER (ORDER BY height) pm
+           FROM pow_block)
+SELECT height, datetime(time - dt, 'unixepoch') AS paused_at, dt / 60 AS minutes,
+       substr(pm, 1, 8) AS last_before, substr(m, 1, 8) AS broke_it
+FROM p WHERE dt > 300 ORDER BY height DESC LIMIT 25;
+```
+
+---
+
+## Previous devnet
+
+> **These findings are from the previous devnet** (PoW ~515k, indexed from
+> `pos.chain` before v16). Heights, keys and the 150-block staking calendar here
+> belong to that chain, not the current featurenet.
+
 Things the index surfaced that were not visible from RPC alone. Each is stated
 with how it was verified and how confident that verification is, because the
 indexer can establish *what is in the chain* but not *what the rules were when
