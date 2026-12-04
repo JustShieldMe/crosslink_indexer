@@ -12,15 +12,16 @@ license = "MIT"
 # crate of the same name and version has none of that, so this path is load
 # bearing; see README "Why this repo is not dependency-free".
 #
-# Points at crosslink_v14p, the exact tree the live zebrad binary is built
-# from (zebra-crosslink/target/release/zebrad symlinks to
-# crosslink_v14p/target_release/release/zebrad) -- not the crosslink_monolith
-# dev checkout, whose zcash_primitives is a different, older-struct-based
-# StakingAction and is no longer wire-compatible with the live node.
-zcash_primitives = { path = "../crosslink_v14p/librustzcash/zcash_primitives" }
+# Points at crosslink_v20, a worktree at the v20 release tag. Its parser accepts
+# every branch id on this featurenet: Nu6_3, FeaturenetUpgrade1 (PoW 55,296),
+# FeaturenetUpgrade2 (165,000), FeaturenetUpgrade3 (189,000) and
+# FeaturenetUpgrade4 (213,000), plus the spending staking-action tags 6-8. A
+# tree without FeaturenetUpgrade4 (v18, old dev) silently drops every staking
+# action from 213,000 on.
+zcash_primitives = { path = "../crosslink_v20/librustzcash/zcash_primitives" }
 # BranchId lives here, not in zcash_primitives; depend on it explicitly rather
 # than relying on a re-export.
-zcash_protocol = { path = "../crosslink_v14p/librustzcash/components/zcash_protocol" }
+zcash_protocol = { path = "../crosslink_v20/librustzcash/components/zcash_protocol" }
 
 rusqlite = { version = "0.32", features = ["bundled"] }
 ureq = { version = "2.12", features = ["json"] }

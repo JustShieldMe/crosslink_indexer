@@ -1,241 +1,214 @@
 # CLI reference
 
 ```
-crosslink-indexer [--db <PATH>] <COMMAND>
+crosslink-indexer [--db <PATH>] [--rpc <URL>] <COMMAND>
 ```
 
-`--db` is global and defaults to `crosslink.sqlite` in the working directory.
-It is created on first use, with WAL journaling so queries keep working while a
-backfill writes.
+`--db` defaults to `crosslink.sqlite` in the working directory and is created on
+first use, with WAL journaling so queries keep working while a backfill writes.
+`--rpc` defaults to `http://127.0.0.1:8232/`. Both are global.
 
-Commands: [`bft`](#bft) · [`pow`](#pow) · [`stats`](#stats) ·
-[`participation`](#participation) · [`finalizer`](#finalizer)
-
----
-
-## `bft`
-
-Index the BFT/finalizer history from the node's `pos.chain` file. Populates
-`bft_block`, `bft_signature`, and `roster_entry`.
-
-```
-crosslink-indexer bft --pos-chain <PATH> [--reset]
-```
-
-| Flag | Description |
-|---|---|
-| `--pos-chain <PATH>` | **Required.** Path to `pos.chain`. Opened strictly read-only. |
-| `--reset` | Discard existing BFT rows and re-index from the start. |
-
-`pos.chain` normally lives beside the node's state directory:
-
-```sh
-ls ~/.cache/zebra/*/pos.chain
-```
-
-Full index of a 1.4 GB file takes about **10 seconds**. Re-running is
-incremental and takes milliseconds:
-
-```
-$ crosslink-indexer bft --pos-chain "$POS"
-indexed 99363 BFT records, now at byte offset 1366818058
-bft_block rows: 99363
-
-$ crosslink-indexer bft --pos-chain "$POS"     # a minute later
-indexed 33 BFT records, now at byte offset 1367320214
-bft_block rows: 99396
-```
-
-### Resume semantics
-
-The command stores a byte offset and a chain identity in `meta`. Before
-resuming it verifies **all** of:
-
-* the stored offset is not past the end of the file;
-* the last indexed record ends exactly at the stored offset;
-* the chain identity (hash of the first decided BFT block) still matches.
-
-If any check fails it re-indexes from scratch and says so:
-
-```
-stored offset 999999 does not match the last indexed record; re-indexing from scratch
-```
-
-This matters because this chain has diverged and been rebuilt before — there are
-`pos.chain.diverged_at_*` snapshots beside the live file. A stale offset applied
-to a rebuilt file would otherwise write silent garbage.
-
-The tail of a live `pos.chain` is routinely torn mid-append; only whole records
-are committed, so a partial record is simply picked up on the next run.
+Commands: [`pow`](#pow) · [`roster`](#roster) · [`bonds`](#bonds) ·
+[`finalizers`](#finalizers) · [`finalizer`](#finalizer) · [`calendar`](#calendar) ·
+[`slash`](#slash) · [`dashboard`](#dashboard) · [`stats`](#stats)
 
 ---
 
 ## `pow`
 
-Index PoW blocks and staking actions over JSON-RPC. Populates `pow_block` and
-`staking_action`.
+Index PoW blocks, staking actions and BFT certificates. Populates `pow_block`,
+`staking_action`, `cert` and `cert_signer`.
 
 ```
-crosslink-indexer pow [--rpc <URL>] [--from <H>] [--to <H>] [--batch <N>] [--quiet]
+crosslink-indexer pow [--from <H>] [--to <H>] [--batch <N>] [--threads <N>] [--quiet]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--rpc <URL>` | `http://127.0.0.1:8232/` | Node JSON-RPC endpoint. |
 | `--from <H>` | resume point | First height. Defaults to one past the last indexed height. |
-| `--to <H>` | chain tip | Last height. Clamped to the tip. |
+| `--to <H>` | finalized height | Last height. Never past the BFT-finalized height. |
 | `--batch <N>` | `500` | Blocks per SQLite transaction. |
+| `--threads <N>` | `8` | Parallel RPC fetches. |
 | `--quiet` | off | Suppress per-batch progress lines. |
 
-Runs at roughly **1,500 blocks/sec**, so a full 515k backfill is about
-**6 minutes**. Progress reports a live rate and estimate:
-
 ```
-$ crosslink-indexer pow --from 0
-indexing PoW blocks 0..=515537 (tip 515537)
-  515499/515537  (1505.6 blk/s, 8646 staking actions, ~0m left)
-indexed 515538 blocks, found 8646 staking actions
-```
-
-Omit `--from` to resume:
-
-```
-$ crosslink-indexer pow
-indexing PoW blocks 515538..=515626 (tip 515626)
-indexed 89 blocks, found 3 staking actions
-```
-
-If already current it exits without work:
-
-```
-nothing to do: already indexed through 515626
+$ crosslink-indexer pow --from 0 --quiet
+indexing PoW blocks 0..=161814 (finalized 161814)
+indexed 161815 blocks, found 10952 staking actions
+put 8677 byte-reversed signer entries back in roster order
 ```
 
 ### Notes
 
-* Each batch commits atomically and updates the resume marker, so an
-  interrupted run loses at most one batch.
-* Rows are written with `INSERT OR REPLACE`, so re-indexing a range is safe and
-  idempotent.
-* Only `VCrosslink` transactions are fully parsed. Others are skipped after an
-  8-byte version-group check, which is what keeps the throughput high.
-* A transaction that fails to parse produces a warning on stderr and is skipped;
-  it does not abort the run.
+* **Finalized only.** About 3% of tip blocks are orphaned on this network, so
+  ingest stops at `get_tfl_final_block_height_and_hash`. On start it also checks
+  the last indexed blocks against the node and deletes any that have left the
+  best chain (databases filled by older builds indexed to the tip).
+* Each block costs two RPCs: `getblock <h> 2` and the raw header, whose fat
+  pointer gives the certificate. A new bond costs one more, to find the address
+  that funded it.
+* Each batch commits atomically and updates the resume marker. Rows are written
+  with `INSERT OR REPLACE`, so re-indexing a range is idempotent.
+* A transaction that fails to parse produces a warning on stderr and is skipped.
+  **Treat any such warning as a parser that is behind the network** (see
+  [operations.md](operations.md#upgrades)).
+* After each run, signer keys written byte-reversed by some miners
+  (PoW 36,308–59,200) are put back in roster order, flagged `reversed = 1`.
 
 ---
 
-## `stats`
+## `roster`
 
-Summary of everything indexed. Cheap; safe to run during a backfill.
-
-```
-crosslink-indexer stats
-```
+Snapshot the roster into `roster_snapshot` and print it.
 
 ```
-== BFT / finalizer ==
-  bft blocks       : 99397
-  height range     : 0 .. 99396
-  signatures       : 1360464
-  roster rows      : 3888438
-  distinct signers : 33
-  roster size      : 1 .. 48
-  mean signed power: 79.8%  (BFT needs > 66.7%)
-== PoW / mining ==
-  blocks           : 515627
-  height range     : 0 .. 515626
-  distinct miners  : 73
-== Staking ==
-  actions          : 8649
-    CreateNewDelegationBond      8352   2159335.1871 ctaz
-    RetargetDelegationBond        281         0.0000 ctaz
-    BeginDelegationUnbonding       10         0.0000 ctaz
-    WithdrawDelegationBond          6       824.1882 ctaz
-  NOTE: 28 actions outside the staking window that consensus does not exempt
-    height 352270 (offset 70)  f2cff876f7fe54223213c2db06b0a4416e065cc21ada67099e294a14b7857ebd
+$ crosslink-indexer roster
+roster at PoW 161824 (27 entries, 12 seats)
+
+seat  finalizer (raw)      power (cTAZ)   share  bank (cTAZ)  address
+   1  ee8d588e…a73982         169978.95  23.02%      4651.06  (not revealed)
+   ...
+2 finalizer(s) hold more than 1/3 of seated power and can halt finality.
 ```
 
-**`mean signed power`** is the average of `signer_power / roster_power`. BFT
-needs more than 66.7%; a value drifting toward that line is the thing to watch.
-
-**The staking-window NOTE** applies the consensus predicate exactly, including
-both carve-outs (`RetargetDelegationBond` exempt, five hardcoded heights). Txids
-are printed in RPC display order, so they paste straight into
-`getrawtransaction`. See [findings.md](findings.md).
+Uses `get_tfl_roster_with_addresses` (v18) when the node has it, which fills in
+each finalizer's `zfinv1` address; older nodes fall back to
+`get_tfl_roster_zats`, whose addresses are always null. Reward banks come from
+`getfinalizerrewardbalance`. A v20 node prints roster keys byte-reversed; the
+indexer detects this and stores them raw either way (see
+[byte-order.md](byte-order.md)). `finalizers`, `slash` and `dashboard` take a
+snapshot automatically if none is stored.
 
 ---
 
-## `participation`
+## `bonds`
 
-Per-finalizer participation over a BFT height range, ordered by mean voting
-power.
+Rebuild the `bond` table from staking actions, then ask the node what each
+bond is worth.
 
 ```
-crosslink-indexer participation [--from <H>] [--to <H>] [--limit <N>]
+crosslink-indexer bonds [--no-rpc] [--threads <N>]
+crosslink-indexer bonds --key <BOND_KEY>
+```
+
+| Flag | Description |
+|---|---|
+| `--no-rpc` | Rebuild from actions only; skip `getbondinfo`. |
+| `--key <HEX>` | Print one bond's full history, including the `spends` field of v18 spending actions. Takes the key in either byte order: as the v20 wallet and RPCs print it, or raw. |
+
+Prints bonds by status (active, unbonding, withdrawn, burned) and, per
+finalizer, the live bonds, principal, value now, annualised growth (APR) and
+the address that funded the most principal. Value includes rewards, which grow
+bonds without a transaction, so only `getbondinfo` knows it; withdrawn bonds are
+fetched once and then left alone.
+
+---
+
+## `finalizers`
+
+Reliability board over recent certificates.
+
+```
+crosslink-indexer finalizers [--days <D>] [--outage-minutes <M>] [--alert-minutes <M>]
 ```
 
 | Flag | Default | Description |
 |---|---|---|
-| `--from <H>` | `0` | First BFT height (inclusive). |
-| `--to <H>` | max indexed | Last BFT height (inclusive). |
-| `--limit <N>` | `40` | Rows to print. |
+| `--days` | `7` | Days of certificates to score. |
+| `--outage-minutes` | `15` | Shortest run of missed certificates counted as an outage. |
+| `--alert-minutes` | off | Only list seated finalizers silent at least this long; exit 2 if any. |
 
 ```
-$ crosslink-indexer participation --from 95000 --limit 8
-finalizer participation over BFT heights 95000..=99358
-
-finalizer (RPC hex)  eligible   signed    rate          mean power
-fe8734cd0a2e8de4         4359     4359  100.0%        1323120.2755 ctaz
-aa0d7c0be893c830         4359     4085   93.7%         637108.7181 ctaz
-647ef7d85182e424         4359     4028   92.4%         318840.1090 ctaz
-1e62d8b43cf12ed0         4359      715   16.4%         229549.4632 ctaz
+seat finalizer (raw)     share  signed    @12   @11   @10  @<=9  outages   longest   last seen
+   5 e7b68007…a76340      9.2%   46.1%   100%   45%   33%   21%       46     2.7 h  14 min ago
+   8 09445c8c…583c43      6.4%   62.5%   100%   77%   44%   33%        0             0 min ago
 ```
 
-Keys are shown in **RPC display order** (truncated to 16 hex chars) so they can
-be matched against node output. `eligible` counts heights where the finalizer
-was in the roster; `signed` counts heights where it also signed the certificate.
+`@N` is the share of N-signer certificates that include the finalizer. A
+certificate closes once more than 2/3 of power has signed, so a finalizer with
+a high `@12` and a low `@10`/`@11` is online but late. Many outages, like seat 5
+above, is a finalizer going away and coming back.
 
-Use a recent `--from` to spot current behaviour — a lifetime average hides a
-finalizer that stopped signing last week.
+A finalizer is counted as eligible from its first signature to its last, or to
+the end of the window if it signed in the window's final 6 hours.
 
 ---
 
 ## `finalizer`
 
-Detail for a single finalizer, including recency windows.
+Detail for one finalizer. The key may be given in either byte order.
 
 ```
-crosslink-indexer finalizer <KEY> [--raw-order]
+$ crosslink-indexer finalizer 09445c8c15b39c61c34ebc76a473976bdf42e22e8ce5cf3874bc435629583c43
+finalizer 09445c8c15b39c61c34ebc76a473976bdf42e22e8ce5cf3874bc435629583c43
+  signed BFT heights: 12734 .. 111196
+  signed / seen     : 51532 / 82723  (62.3%)
+  last   1000 heights: 369/775  (47.6%)
+  last  10000 heights: 4469/7911  (56.5%)
+  live bonds        : 392, 45971.92 cTAZ (run `bonds` to refresh)
 ```
 
-| Argument | Description |
-|---|---|
-| `<KEY>` | 32-byte hex pubkey, in **RPC display order** by default. |
-| `--raw-order` | Interpret `<KEY>` as literal storage bytes instead. |
+"Seen" counts certificates some header pointed at, which is fewer than the BFT
+heights in the range.
+
+---
+
+## `calendar`
+
+The staking window and every scheduled height: network upgrades, each release's
+end-of-support warning and halt, and slashforks, with UTC estimates at 25 s per
+block.
 
 ```
-$ crosslink-indexer finalizer 034ad1af698987ba532b7a9acbaecebae8af0d5057cccda0e48d2e0acd3487fe
-finalizer 034ad1af698987ba532b7a9acbaecebae8af0d5057cccda0e48d2e0acd3487fe
-  raw storage order : fe8734cd0a2e8de4a0cdcc57500dafe8baceaecb9a7a2b53ba878969afd14a03
-  in roster heights : 13737 .. 99358
-  eligible / signed : 85622 / 0  (0.0%)
-  mean voting power : 98165.9236 ctaz
-  last   100 heights : 0/100  (0.0%)
-  last  1000 heights : 0/1000  (0.0%)
-  last 10000 heights : 0/10000  (0.0%)
+staking calendar: period 10368, window 3456 blocks
+  window OPEN: block 1289 of 3456; closes at 221184 ~2026-12-03 12:20 UTC (in 15 h)
+  ...
+  213000  FeaturenetUpgrade4 activates         passed                             v19: withdrawals wait for finality
+  237014  v19 nodes stop                       ~2026-12-08 02:16 UTC (in 5 days)  end of support
+  238792  v20 nodes start warning              ~2026-12-08 14:37 UTC (in 5 days)  released at 214600
+  262984  v20 nodes stop                       ~2026-12-15 14:37 UTC (in 12 days) end of support
 ```
 
-The trailing windows are the useful part: lifetime numbers lag badly, and a
-finalizer that went quiet recently shows up here immediately.
+The heights are copied from the node's consensus code (sources in
+`src/schedule.rs`); update them there when a release moves one.
 
-> If this reports **"never appeared in any roster"**, suspect byte order before
-> concluding the finalizer is unknown. See [byte-order.md](byte-order.md).
+---
+
+## `slash`
+
+For each scheduled slashfork, the terminated finalizers and the bonds still
+delegated to them, which are burned at activation unless retargeted first.
+After activation, bonds the node reports as burned (`getbondinfo` status 3).
+
+v20 ships no slashfork, so this prints `no slashfork is scheduled`. v19 and
+earlier shipped one at PoW 228,096; v20 withdrew it because BFT never received
+that schedule, and shipping it would have forked BFT at height 2158.
+
+---
+
+## `dashboard`
+
+Write one self-contained HTML page (no scripts, no external requests): summary,
+silent-finalizer alert, the 7-day reliability board, the calendar, slash
+impact, and the finalizer directory with stake, reward bank, live bonds, APR
+and top funder.
+
+```
+crosslink-indexer dashboard --out board.html
+```
+
+---
+
+## `stats`
+
+Summary of everything indexed, plus any staking action consensus would have
+rejected for being outside the staking window (Retarget and Convert are
+exempt). There should be none; one means the calendar constants are wrong.
 
 ---
 
 ## Exit codes
 
-`0` on success; nonzero with a message on stderr for a missing `pos.chain`, an
-unreachable RPC endpoint, an unreadable database, or a `pos.chain` whose
-structure fails the sanity limits (which indicates corruption or a format
-change).
+`0` on success; `2` from `finalizers --alert-minutes` when a seated finalizer is
+silent; nonzero with a message on stderr for an unreachable RPC endpoint or an
+unreadable database.

@@ -3,14 +3,16 @@
 ## Requirements
 
 * A Rust toolchain (built and tested on 1.96.0 stable).
-* A checkout of `crosslink_monolith` **as a sibling directory**.
-* Read access to the node's `pos.chain` file, and its JSON-RPC endpoint.
+* A checkout of the monolith at the **v20** release tag **as a sibling
+  directory** named `crosslink_v20` (a `git worktree` of any monolith clone
+  works).
+* The node's JSON-RPC endpoint.
 
 ## Layout
 
 ```
 parent/
-├── crosslink_monolith/     <- the node
+├── crosslink_v20/          <- monolith at tag v20
 └── crosslink-indexer/      <- this repo
 ```
 
@@ -18,11 +20,24 @@ This layout is required by default because `Cargo.toml` points at the monolith
 with relative paths:
 
 ```toml
-zcash_primitives = { path = "../crosslink_monolith/librustzcash/zcash_primitives" }
-zcash_protocol   = { path = "../crosslink_monolith/librustzcash/components/zcash_protocol" }
+zcash_primitives = { path = "../crosslink_v20/librustzcash/zcash_primitives" }
+zcash_protocol   = { path = "../crosslink_v20/librustzcash/components/zcash_protocol" }
 ```
 
 To keep the monolith elsewhere, edit those two paths.
+
+Why v20: the parser has to know every consensus branch id the network uses.
+v20 knows FeaturenetUpgrade1–4. FeaturenetUpgrade4 (scheduled by v19,
+active from PoW 213,000) has its own branch id, so a tree that predates it,
+such as v18 or the old `dev` worktree, drops every staking action from 213,000
+on without an error. v20's parser reads all earlier blocks the same way. v20
+also gives keys their own types (`PubKeyID`, `BondKey`, `BondTxid`), which the
+indexer unwraps to raw bytes.
+
+```sh
+git -C ../crosslink_monolith fetch origin --tags
+git -C ../crosslink_monolith worktree add --detach ../crosslink_v20 v20
+```
 
 ## Why there is a path dependency at all
 
@@ -33,7 +48,7 @@ Both of the interesting formats need consensus-exact parsing:
 
 * **Staking actions** live in the `VCrosslink` transaction variant — tx version
   7, version group `0xFFFFFFFE` — serialised after the Orchard bundle.
-* **BFT blocks and certificates** use a bespoke binary layout.
+* **Certificates** (the fat pointer in each PoW header) use a bespoke binary layout.
 
 That parsing exists only in the monolith's **fork** of `zcash_primitives`. The
 crates.io crate of the same name and version has no `bft` module, no
@@ -105,8 +120,8 @@ database does not fail, it silently creates a new empty one and reports zeros.
 
 ```
 $ cd /tmp && crosslink-indexer stats
-== BFT / finalizer ==
-  bft blocks       : 0
+== BFT certificates (from fat pointers) ==
+  certificates     : 0
 == PoW / mining ==
   blocks           : 0
 ```
@@ -135,13 +150,11 @@ alias cidx='crosslink-indexer --db ~/crosslink-indexer/crosslink.sqlite'
 
 ## Keeping up with the monolith
 
-When the monolith's wire formats change, rebuild:
+When the network schedules an upgrade, rebuild against a tree that knows it
+before the upgrade height, then re-index from that height if `pow` warned
+about parse failures. See [operations.md](operations.md#upgrades).
 
 ```sh
-git -C ../crosslink_monolith pull
-cargo build --release
-./target/release/crosslink-indexer bft --pos-chain "$POS" --reset
+git -C ../crosslink_v18dev fetch origin && git -C ../crosslink_v18dev checkout --detach origin/dev
+cargo build --release && cargo test --release
 ```
-
-The indexer stores `bft_block.version` for every record, so a format bump is
-visible in the data. See [operations.md](operations.md#when-formats-change).

@@ -8,44 +8,20 @@ several columns are easy to misinterpret without it.
 Crosslink runs a **proof-of-work chain** and a **BFT (proof-of-stake)
 finalization chain** side by side.
 
-* The **PoW chain** produces blocks the usual Zcash way. Heights here run to
-  ~515,000 on the devnet this was built against.
+* The **PoW chain** produces blocks the usual Zcash way, every 25 seconds.
 * The **BFT chain** is a separate chain of *decided blocks*, each finalizing a
-  PoW block. Its heights are independent — ~99,000 when PoW was at ~515,000.
+  PoW block a few blocks behind the tip. Its heights are independent: BFT
+  ~111,000 when PoW was at ~162,000 on the featurenet.
 
-The ratio between them is **not fixed**, and averaging over all history hides
-that. Measured per 20,000 BFT heights, PoW blocks finalized per BFT block:
-
-| BFT heights | PoW blocks per BFT block |
-|---|---|
-| 0–20k | 12.65 |
-| 20k–40k | 3.80 |
-| 40k–60k | 2.95 |
-| 60k–80k | 3.55 |
-| 80k+ | 2.92 |
-
-So the network settled from ~12 early on to ~3 once finalizers were
-participating steadily. Finality currently runs about **2 PoW blocks behind the
-tip**. Derive both from the data rather than assuming a constant:
+Every PoW header ends with a **fat pointer** to the latest finalized BFT block:
+its hash, height and round, plus the certificate's signatures. That is how the
+two chains link, and it is the indexer's only source of BFT history
+(`pow_block.fp_bft_height`, `cert`, `cert_signer`). When two BFT blocks are
+decided between consecutive PoW blocks, the next header points at the later
+one, so about a fifth of BFT heights never appear.
 
 ```sql
-WITH j AS (SELECT b.bft_height, p.height AS pow_height
-           FROM bft_block b JOIN pow_block p ON p.hash = b.candidate_hash)
-SELECT bft_height, pow_height - LAG(pow_height) OVER (ORDER BY bft_height) AS gap
-FROM j;
-```
-
-A BFT block carries a small run of PoW block headers. The **first** header is
-the *finalization candidate* — the PoW block that block finalizes. On this
-network each BFT block carries exactly 3 headers (the network's
-`bc_confirmation_depth_sigma`).
-
-`bft_block.candidate_hash` is the hash of that first header, which is how the
-two chains join:
-
-```sql
-SELECT b.bft_height, p.height AS pow_height
-FROM bft_block b JOIN pow_block p ON p.hash = b.candidate_hash;
+SELECT height, fp_bft_height, fp_round, fp_signers FROM pow_block ORDER BY height DESC LIMIT 10;
 ```
 
 ## Finalizers, rosters, and certificates
@@ -62,51 +38,49 @@ A **certificate** (`FatPointerToBftBlock` in the source) is the proof that a
 block was decided: a vote — block hash, height, round — plus the signatures of
 the finalizers who voted for it.
 
+The roster holds every finalizer with stake, but only the top **12 by voting
+power** are seated and vote. Voting power equals a finalizer's live bonds plus
+its unconverted reward bank.
+
 ### Participation: the central idea
 
-`roster_entry` says who *could* have signed at a height. `bft_signature` says
-who *did*. The gap between them is the finalizer-behaviour signal:
+`cert_signer` says who *did* sign each certificate. Who *could* have is not
+recorded anywhere public, so eligibility is inferred from each finalizer's own
+signing span.
 
-```sql
-SELECT r.pub_key, COUNT(*) AS eligible, SUM(s.pub_key IS NOT NULL) AS signed
-FROM roster_entry r
-LEFT JOIN bft_signature s USING (bft_height, pub_key)
-GROUP BY r.pub_key;
-```
-
-> **BFT needs two thirds by power, not by count.** A certificate with 15
-> signatures against a 45-member roster is entirely normal, because those 15
-> may hold most of the stake. Always weight by `voting_power`. `bft_block`
-> stores `signer_power` and `roster_power` precomputed for exactly this reason;
-> `signer_power / roster_power` is the number that matters, and it should stay
-> above 0.667.
+> **A certificate closes as soon as more than two thirds of power has signed.**
+> A finalizer missing from a certificate may simply have been late. Inclusion by
+> certificate size tells the two apart: a finalizer in every 12-signer
+> certificate but few 10- or 11-signer ones is online and slow. See
+> `crosslink-indexer finalizers`.
 
 ### Rounds
 
-`bft_block.cert_round` is the consensus round that produced the decision. Round
-0 means decided first try; higher rounds mean earlier rounds failed to reach a
-decision. On this network most blocks take 2–3 rounds, and round 0 is the
-*minority* — so a nonzero round is normal, not an incident. Watch the
-distribution and its drift rather than individual values.
+`cert.round` is the consensus round that produced the decision. Round 0 means
+decided first try. On the featurenet only about 4% of heights decide in round 0
+and the median is round 4, so a nonzero round is normal, not an incident.
 
 ## Staking
 
 ### The staking period and window
 
-Staking actions are only valid in a recurring window:
+Staking actions are only valid in a recurring window (featurenet calendar,
+`zcash_primitives::transaction`):
 
 ```
-STAKING_PERIOD     = 150 blocks     "a staking day"
-STAKING_DAY_WINDOW = 70 blocks      actions allowed when height % 150 < 70
+STAKING_PERIOD     = 10,368 blocks  "a staking day", about three days at 25 s
+STAKING_DAY_WINDOW =  3,456 blocks  actions allowed when height % 10368 < 3456
 ```
 
-`staking_action.period_offset` is `height % 150`, stored so a violation shows up
-as data rather than being normalised away.
+`staking_action.period_offset` is `height % 10368`, stored so a violation shows
+up as data rather than being normalised away. `crosslink-indexer calendar`
+shows where the network is in the cycle.
 
-Two carve-outs in the consensus rule (`check_staking_day_window` in
+Carve-outs in the consensus rule (`check_staking_day_window` in
 `zebra-consensus`):
 
-* `RetargetDelegationBond` is **exempt** and may be submitted at any time.
+* `RetargetDelegationBond` and `ConvertFinalizerRewardToDelegationBond` are
+  **exempt** and may be submitted at any time.
 * Heights **1120, 2320, 2620, 2621, 3224** are hardcoded exceptions.
 
 A related rule, `STAKING_ACTION_DELAY` (= `STAKING_DAY_WINDOW + 5` = 75 blocks),
@@ -115,8 +89,9 @@ requires that many blocks to pass between actions on the same bond.
 ### Bonds and their lifecycle
 
 A **bond** is a delegation of stake to a finalizer, identified by
-`bond_key` — a unique public key generated per bond (`arg32_0` in the raw
-action). The normal lifecycle:
+`bond_key` — a unique public key generated per bond (`unique_pubkey` in the
+action). The normal lifecycle (or `ConvertFinalizerRewardToDelegationBond`
+in place of the create, for a bond made from a reward bank):
 
 ```
 CreateNewDelegationBond   -> bond exists, amount_zats staked to target_finalizer
@@ -134,21 +109,18 @@ WHERE bond_key = ? ORDER BY height;
 
 ### Action kinds
 
-| Code | Name | `amount_zats` | `target_finalizer` |
+| `kind` | Name | `amount_zats` | Finalizer columns |
 |---|---|---|---|
-| 0 | `Null` | — | — | *(never indexed)* |
-| 1 | `CreateNewDelegationBond` | amount staked | yes |
-| 2 | `BeginDelegationUnbonding` | 0 | no |
-| 3 | `WithdrawDelegationBond` | amount withdrawn | no |
-| 4 | `RetargetDelegationBond` | 0 | yes (the new target) |
-| 5 | `RegisterFinalizer` | 0 | no |
-| 6 | `ConvertFinalizerRewardToDelegationBond` | amount | yes |
-| 7 | `UpdateFinalizerKey` | 0 | yes |
+| 0 | `Null` | — | never indexed |
+| 1 | `CreateNewDelegationBond` | amount staked | `target_finalizer` |
+| 2 | `BeginDelegationUnbonding` | 0 | none |
+| 3 | `WithdrawDelegationBond` | amount withdrawn | none |
+| 4 | `RetargetDelegationBond` | 0 | `from_finalizer`, `to_finalizer` |
+| 5 | `ConvertFinalizerRewardToDelegationBond` | amount moved out of the reward bank | `target_finalizer` |
 
-Kinds 5–7 exist in the protocol but had not appeared on this devnet at the time
-of writing. `amount_zats` is stored exactly as it appears in the action; the
-table above says how to read it, and a `0` for a retarget is meaningful (nothing
-moved), not missing data.
+On the wire, v18 adds tags 6, 7 and 8 for the spending forms of 2, 3 and 4;
+they are stored with `kind` 2, 3 or 4 and `spends` set. A `0` amount for a
+retarget is meaningful (nothing moved), not missing data.
 
 Amounts are in **zatoshis**; divide by `1e8` for ctaz.
 
@@ -162,13 +134,31 @@ later coinbase outputs are funding streams and are not attributed to the miner.
 timestamp (seconds, UTC) and is miner-supplied, so it is not perfectly monotonic
 — use height for ordering and treat `time` as approximate.
 
+## Network upgrades
+
+Each featurenet upgrade (`FeaturenetUpgrade1` at PoW 55,296, `2` at 165,000,
+`3` at 189,000) gives transactions a new consensus branch id. A parser built
+against an older monolith rejects every staking transaction carrying an id it
+does not know, which is how a v14 build of this indexer missed every staking
+action after 55,296. v18 also adds **spending** variants of unbond, withdraw and
+retarget (wire tags 6–8) that name the bond version they act on; they are stored
+under their base kind with `staking_action.spends` set.
+
+## Rewards, slashing and value
+
+* **Bond value.** Rewards grow bonds without a transaction, so only
+  `getbondinfo` knows what a bond is worth. `crosslink-indexer bonds` stores
+  that next to the principal, which gives growth and an annualised rate per
+  finalizer.
+* **Reward banks.** A finalizer's commission accrues in a bank
+  (`getfinalizerrewardbalance`) until converted into a bond.
+* **Slashing.** A slashfork burns every bond still delegated to a terminated
+  finalizer at its activation height, with no transaction. `getbondinfo`
+  reports such bonds as status 3 (burned); `crosslink-indexer slash` lists the
+  bonds at risk beforehand.
+
 ## What is *not* in the data
 
-* **Staking rewards / yield.** `getbondinfo` returns only
-  `{amount, status, last_action_height}`; no RPC and no on-chain field separates
-  yield from principal. This indexer records principal movements only. Any
-  "rewards earned" number would be invented.
-* **Slashing.** The node has a slashed-bond index in its own state, but nothing
-  is exposed to reconstruct slashing history here.
-* **Per-signature attribution of proposal signatures.** See
-  [schema.md](schema.md#limits).
+* **Who could have signed at each height.** See above.
+* **Votes in failed rounds.** The fat pointer carries only the winning round's
+  certificate.
